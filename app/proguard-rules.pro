@@ -1,0 +1,4 @@
+-keepattributes *Annotation*
+-keep class com.lumencamera.app.core.model.** { *; }
+-keep class com.lumencamera.app.data.db.** { *; }
+-dontwarn org.slf4j.**

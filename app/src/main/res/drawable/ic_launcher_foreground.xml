@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer thin lens ring -->
+    <path
+        android:pathData="M54,28 A26,26 0 1,1 53.99,28 Z"
+        android:strokeWidth="2.4"
+        android:strokeColor="#F4F4F5"
+        android:fillColor="#00000000" />
+    <!-- Inner aperture ring -->
+    <path
+        android:pathData="M54,40 A14,14 0 1,1 53.99,40 Z"
+        android:strokeWidth="1.6"
+        android:strokeColor="#A1A1AA"
+        android:fillColor="#00000000" />
+    <!-- Subtle aperture blades -->
+    <path
+        android:pathData="M54,28 L61,44 M76.5,41 L60,51 M76.5,67 L60,57 M54,80 L47,64 M31.5,67 L48,57 M31.5,41 L48,51"
+        android:strokeWidth="1.4"
+        android:strokeColor="#52525B"
+        android:strokeLineCap="round" />
+    <!-- Center warm amber optical dot -->
+    <path
+        android:fillColor="#E5A93C"
+        android:pathData="M54,49.5 A4.5,4.5 0 1,1 53.99,49.5 Z" />
+</vector>

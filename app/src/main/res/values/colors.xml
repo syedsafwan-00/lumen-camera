@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="lumen_black">#FF000000</color>
+    <color name="lumen_charcoal">#FF121212</color>
+    <color name="lumen_amber">#FFE5A93C</color>
+</resources>
