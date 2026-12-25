@@ -66,6 +66,7 @@ data class CameraUiState(
     val timer: CaptureTimer = CaptureTimer.OFF,
     val burstMode: Boolean = false,
     val portraitBlurIntensity: Float = 0.55f,
+    val nightStackingEnabled: Boolean = false,
     val timeLapseIntervalSec: Float = 1.0f,
     val timeLapseOutputFps: Int = 30,
 
@@ -135,6 +136,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     val activeCapabilities: StateFlow<CameraCapabilities?> = engine.activeCapabilities
     val allCapabilities: StateFlow<List<CameraCapabilities>> = engine.allCapabilities
+    val activeStreamConfig = engine.activeStreamConfig
+    val isPreviewShutterCapped = engine.isPreviewShutterCapped
+    val streamNotice = engine.streamNotice
     val telemetry: StateFlow<LiveTelemetry> = engine.telemetry
     val histogram: StateFlow<HistogramData> = engine.histogram
     val levelState: StateFlow<LevelState> = orientationManager.levelState
@@ -216,6 +220,26 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearCameraError() {
         engine.clearError()
+        engine.clearStreamNotice()
+    }
+
+    fun clearStreamNotice() {
+        engine.clearStreamNotice()
+    }
+
+    fun toggleNightStacking() {
+        val caps = activeCapabilities.value
+        if (caps != null && !caps.supportsSequentialNightStacking) {
+            _uiState.update { it.copy(toastMessage = "4F Stack unavailable on this hardware.") }
+            return
+        }
+        val next = !_uiState.value.nightStackingEnabled
+        _uiState.update {
+            it.copy(
+                nightStackingEnabled = next,
+                toastMessage = if (next) "4F Stack ON (sequential capture)" else "4F Stack OFF (single frame)"
+            )
+        }
     }
 
     fun rebindIfReady() {
@@ -235,7 +259,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(videoFps = validFps, toastMessage = note) }
         }
 
-        engine.bindCamera(
+        val bindResult = engine.bindCamera(
             lifecycleOwner = owner,
             surfaceProvider = provider,
             facing = s.facing,
@@ -249,9 +273,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             videoBitratePreset = curSettings.videoBitratePreset,
             stabilization = s.stabilization,
             hdrEnabled = s.hdrEnabled,
+            wantHistogramAnalysis = curSettings.showHistogram,
             manualState = s.manualState
         )
-        engine.setZoomRatio(s.zoomRatio)
+        bindResult.onSuccess { resolved ->
+            if (resolved.isVideoSession && (resolved.videoResolution != s.videoResolution || resolved.videoFps != validFps)) {
+                _uiState.update {
+                    it.copy(videoResolution = resolved.videoResolution, videoFps = resolved.videoFps)
+                }
+            }
+            engine.setZoomRatio(s.zoomRatio)
+        }
     }
 
     fun switchCamera() {
@@ -275,8 +307,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             note = caps.supportedReasonFor("SLOW_MOTION")
         } else if (mode == CameraMode.PORTRAIT && caps?.extensions?.bokehSupported == false) {
             note = "No hardware depth extension; using software portrait blur."
-        } else if (mode == CameraMode.NIGHT && caps?.extensions?.nightSupported == false) {
-            note = "Multi-frame stacking active (4 frames aligned)."
+        } else if (mode == CameraMode.NIGHT) {
+            note = if (caps?.extensions?.nightSupported == true) {
+                "Hardware Night extension active."
+            } else {
+                "Night ready. Tap 4F STACK to enable optional multi-frame stacking."
+            }
         } else if (mode == CameraMode.MACRO) {
             val macroLens = caps?.physicalLenses?.firstOrNull { it.isMacroCapable }
             if (macroLens != null) {
@@ -293,6 +329,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 zoomRatio = targetZoom,
                 showProControls = mode == CameraMode.PRO,
                 showFilterPanel = if (mode == CameraMode.PANORAMA) false else it.showFilterPanel,
+                nightStackingEnabled = if (mode != CameraMode.NIGHT) false else it.nightStackingEnabled,
                 toastMessage = note
             )
         }
@@ -388,13 +425,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun resetManualControls() {
         _uiState.update { it.copy(manualState = ManualControlState(), manualFocusSliderValue = 0f) }
-        engine.applyManualControls(ManualControlState(), _uiState.value.stabilization, _uiState.value.videoFps, _uiState.value.mode.isVideo)
+        val cfg = engine.activeStreamConfig.value
+        engine.applyManualControls(
+            ManualControlState(),
+            stabilization = cfg?.stabilization ?: _uiState.value.stabilization,
+            videoFpsRange = cfg?.targetFpsRange,
+            isVideo = cfg?.isVideoSession ?: _uiState.value.mode.isVideo
+        )
     }
 
     private fun updateManual(transform: ManualControlState.() -> ManualControlState) {
         val next = _uiState.value.manualState.transform()
         _uiState.update { it.copy(manualState = next) }
-        engine.applyManualControls(next, _uiState.value.stabilization, _uiState.value.videoFps, _uiState.value.mode.isVideo)
+        val cfg = engine.activeStreamConfig.value
+        engine.applyManualControls(
+            next,
+            stabilization = cfg?.stabilization ?: _uiState.value.stabilization,
+            videoFpsRange = cfg?.targetFpsRange,
+            isVideo = cfg?.isVideoSession ?: _uiState.value.mode.isVideo
+        )
     }
 
     fun selectFilterPreset(preset: FilterPreset) {
@@ -617,38 +666,89 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
 
-            // Night Mode multi-frame alignment + stacking (when vendor NIGHT extension isn't active)
-            if (s.mode == CameraMode.NIGHT && caps?.extensions?.nightSupported != true) {
+            // Optional Night Mode sequential 4-frame alignment + stacking (NEVER automatic!)
+            if (s.mode == CameraMode.NIGHT && s.nightStackingEnabled && caps?.extensions?.nightSupported != true) {
                 val frameCount = 4
                 val frames = mutableListOf<Bitmap>()
                 val tmpFiles = mutableListOf<File>()
-                for (i in 1..frameCount) {
-                    _uiState.update { it.copy(captureStatus = "Hold steady… $i/$frameCount") }
-                    val f = File(getApplication<Application>().cacheDir, "night_$i.jpg")
-                    engine.takePhotoToFile(f).onSuccess {
-                        tmpFiles.add(it)
-                        CaptureProcessor.decodeOrientedBitmap(it, maxDim = 2560)?.let(frames::add)
+                try {
+                    for (i in 1..frameCount) {
+                        _uiState.update { it.copy(captureStatus = "Hold steady… $i/$frameCount") }
+                        val f = File(getApplication<Application>().cacheDir, "night_$i.jpg")
+                        engine.takePhotoToFile(f).onSuccess {
+                            tmpFiles.add(it)
+                            CaptureProcessor.decodeOrientedBitmap(it, maxDim = 2048)?.let(frames::add)
+                        }
                     }
-                }
-                if (frames.isNotEmpty()) {
-                    _uiState.update { it.copy(captureStatus = "Aligning & stacking…") }
-                    var merged = CaptureProcessor.stackNightFrames(frames)
-                    merged = CaptureProcessor.cropToAspectRatio(merged, s.aspectRatio)
-                    if (!s.gradingParams.isIdentity) {
-                        merged = GlPhotoRenderer.render(merged, s.gradingParams)
+                    if (frames.size >= 2) {
+                        _uiState.update { it.copy(captureStatus = "Aligning & stacking…") }
+                        var merged = CaptureProcessor.stackNightFrames(frames)
+                        merged = CaptureProcessor.cropToAspectRatio(merged, s.aspectRatio)
+                        if (!s.gradingParams.isIdentity) {
+                            merged = GlPhotoRenderer.render(merged, s.gradingParams)
+                        }
+                        mediaStore.saveBitmap(
+                            bitmap = merged,
+                            subfolder = subfolder,
+                            quality = cfg.photoQuality.jpegQuality,
+                            prefix = "LUMEN_NIGHT",
+                            exifSourceFile = tmpFiles.firstOrNull()
+                        )
+                        merged.recycle()
+                        _uiState.update { it.copy(toastMessage = "Night photo saved (${frames.size} frames stacked)") }
+                    } else if (frames.size == 1) {
+                        mediaStore.insertMediaFile(
+                            sourceFile = tmpFiles.first(),
+                            displayName = "LUMEN_NIGHT_${Formatters.fileTimestampSuffix()}.jpg",
+                            mimeType = "image/jpeg",
+                            isVideo = false,
+                            relativePath = subfolder
+                        )
+                        _uiState.update { it.copy(toastMessage = "Saved single Night frame (insufficient frames for stack)") }
+                    } else {
+                        _uiState.update { it.copy(toastMessage = "Night capture failed") }
                     }
-                    mediaStore.saveBitmap(
-                        bitmap = merged,
-                        subfolder = subfolder,
-                        quality = cfg.photoQuality.jpegQuality,
-                        prefix = "LUMEN_NIGHT",
-                        exifSourceFile = tmpFiles.firstOrNull()
-                    )
-                    frames.forEach { it.recycle() }
+                } finally {
+                    frames.forEach { if (!it.isRecycled) it.recycle() }
                     tmpFiles.forEach { it.delete() }
-                    _uiState.update { it.copy(toastMessage = "Night photo saved (${frames.size} frames stacked)") }
-                } else {
-                    _uiState.update { it.copy(toastMessage = "Night capture failed") }
+                }
+                refreshLatestMedia()
+                refreshStorage()
+                return
+            }
+
+            // Pro long-exposure still capture: preview stayed capped <= 1/15s while still gets exact shutter!
+            val reqExp = s.manualState.manualExposureTimeNs
+            if (caps?.supportsManualSensor == true && reqExp != null &&
+                reqExp > com.lumencamera.app.camera.capability.CameraConfigurationManager.PREVIEW_MAX_SHUTTER_NS
+            ) {
+                _uiState.update { it.copy(captureStatus = "Long exposure ${Formatters.formatShutterSpeed(reqExp)}…") }
+                val tmpLong = File(getApplication<Application>().cacheDir, "long_${System.currentTimeMillis()}.jpg")
+                val iso = (s.manualState.manualIso ?: engine.telemetry.value.iso ?: 100)
+                    .let { v -> caps.isoRange?.let { v.coerceIn(it) } ?: v }
+                engine.unbindAll()
+                val res = CaptureProcessor.captureManualStillJpeg(
+                    context = getApplication(),
+                    cameraId = caps.cameraId,
+                    outputFile = tmpLong,
+                    manualIso = iso,
+                    manualExposureNs = caps.exposureTimeRangeNs?.let { reqExp.coerceIn(it) } ?: reqExp,
+                    manualFocusDiopters = s.manualState.manualFocusDiopters,
+                    jpegQuality = cfg.photoQuality.jpegQuality
+                )
+                rebindIfReady()
+                res.onSuccess { f ->
+                    mediaStore.insertMediaFile(
+                        sourceFile = f,
+                        displayName = "LUMEN_PRO_${Formatters.fileTimestampSuffix()}.jpg",
+                        mimeType = "image/jpeg",
+                        isVideo = false,
+                        relativePath = subfolder
+                    )
+                    f.delete()
+                    _uiState.update { it.copy(toastMessage = "Saved long exposure (${Formatters.formatShutterSpeed(reqExp)})") }
+                }.onFailure { err ->
+                    _uiState.update { it.copy(toastMessage = "Long exposure failed: ${err.message}") }
                 }
                 refreshLatestMedia()
                 refreshStorage()

@@ -19,13 +19,21 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
 /**
- * Hardware-accelerated OpenGL ES 2.0 camera preview view that implements CameraX's
- * Preview.SurfaceProvider directly onto a SurfaceTexture, rendering live filters,
- * color grading, zebra warnings, clipping indicators, and focus peaking at 60 FPS.
+ * Hardware-accelerated OpenGL ES 2.0 camera preview view connected directly to CameraX's
+ * Preview.SurfaceProvider.
+ *
+ * Key quality & reliability guarantees:
+ * - Explicit RGBA 8-8-8-8 EGL config (prevents soft/banded RGB565 driver fallback).
+ * - Identity-guarded Surface release (prevents stale mode-switch callbacks from killing
+ *   a newly bound camera session's active Surface).
+ * - Honors SurfaceRequest.TransformationInfo rotation degrees for accurate aspect-ratio
+ *   rendering without stretching or heavy cropping blur.
+ * - Matches GLSL texel size to actual camera buffer dimensions for crisp sharpening/peaking.
  */
 class GlCameraPreview(context: Context) : GLSurfaceView(context) {
 
     private val renderer = CameraGlRenderer()
+    private val mainExecutor = ContextCompat.getMainExecutor(context)
 
     @Volatile
     var gradingParams: ColorGradingParams = ColorGradingParams()
@@ -69,12 +77,26 @@ class GlCameraPreview(context: Context) : GLSurfaceView(context) {
             renderer.mirrorHorizontal = value
         }
 
+    @Volatile
+    var fitCenter: Boolean = false
+        set(value) {
+            field = value
+            renderer.fitCenter = value
+        }
+
     val surfaceProvider: Preview.SurfaceProvider = Preview.SurfaceProvider { request ->
+        request.setTransformationInfoListener(mainExecutor) { info ->
+            queueEvent {
+                renderer.updateTransformation(info.rotationDegrees)
+            }
+        }
         queueEvent {
-            renderer.attachSurfaceRequest(request) { surface ->
-                request.provideSurface(surface, ContextCompat.getMainExecutor(context)) {
+            renderer.attachSurfaceRequest(request) { providedSurface ->
+                request.provideSurface(providedSurface, mainExecutor) {
                     queueEvent {
-                        renderer.releaseCameraSurface()
+                        // Guard: only release if this exact Surface is still the active one.
+                        // Prevents fast mode switches from closing the new camera's Surface!
+                        renderer.releaseCameraSurfaceIfMatch(providedSurface)
                     }
                 }
             }
@@ -83,6 +105,8 @@ class GlCameraPreview(context: Context) : GLSurfaceView(context) {
 
     init {
         setEGLContextClientVersion(2)
+        // Force full 24-bit RGB color (never fall back to blurry/banded 16-bit RGB565)
+        setEGLConfigChooser(8, 8, 8, 8, 0, 0)
         preserveEGLContextOnPause = true
         setRenderer(renderer)
         renderMode = RENDERMODE_CONTINUOUSLY
@@ -109,7 +133,7 @@ class GlCameraPreview(context: Context) : GLSurfaceView(context) {
         private var viewHeight = 1920
         private var bufferWidth = 1080
         private var bufferHeight = 1440
-        private var sensorRotation = 0
+        private var rotationDegrees = 90
         private var startTimeNs = System.nanoTime()
 
         @Volatile var gradingParams: ColorGradingParams = ColorGradingParams()
@@ -118,6 +142,7 @@ class GlCameraPreview(context: Context) : GLSurfaceView(context) {
         @Volatile var showHighlightClip: Boolean = false
         @Volatile var showShadowClip: Boolean = false
         @Volatile var mirrorHorizontal: Boolean = false
+        @Volatile var fitCenter: Boolean = false
 
         private val quadVertices: FloatBuffer = createFloatBuffer(
             floatArrayOf(
@@ -170,6 +195,11 @@ class GlCameraPreview(context: Context) : GLSurfaceView(context) {
             updateMvpMatrix()
         }
 
+        fun updateTransformation(newRotationDegrees: Int) {
+            rotationDegrees = ((newRotationDegrees % 360) + 360) % 360
+            updateMvpMatrix()
+        }
+
         fun attachSurfaceRequest(request: SurfaceRequest, onSurfaceReady: (Surface) -> Unit) {
             val st = surfaceTexture
             if (st == null) {
@@ -179,16 +209,23 @@ class GlCameraPreview(context: Context) : GLSurfaceView(context) {
             bufferWidth = request.resolution.width.coerceAtLeast(1)
             bufferHeight = request.resolution.height.coerceAtLeast(1)
             st.setDefaultBufferSize(bufferWidth, bufferHeight)
-            cameraSurface?.release()
+            val prev = cameraSurface
             val surface = Surface(st)
             cameraSurface = surface
+            // Defer old surface release slightly after creating new one
+            prev?.release()
+            frameAvailable.set(false)
             updateMvpMatrix()
             onSurfaceReady(surface)
         }
 
-        fun releaseCameraSurface() {
-            cameraSurface?.release()
-            cameraSurface = null
+        fun releaseCameraSurfaceIfMatch(target: Surface) {
+            if (cameraSurface === target) {
+                cameraSurface?.release()
+                cameraSurface = null
+            } else {
+                target.release()
+            }
         }
 
         override fun onFrameAvailable(surfaceTexture: SurfaceTexture?) {
@@ -217,8 +254,8 @@ class GlCameraPreview(context: Context) : GLSurfaceView(context) {
                 params = gradingParams,
                 texMatrix = texMatrix,
                 mvpMatrix = mvpMatrix,
-                texWidth = viewWidth,
-                texHeight = viewHeight,
+                texWidth = bufferWidth,
+                texHeight = bufferHeight,
                 timeSec = timeSec,
                 showZebra = showZebra,
                 showFocusPeaking = showFocusPeaking,
@@ -241,19 +278,28 @@ class GlCameraPreview(context: Context) : GLSurfaceView(context) {
             Matrix.setIdentityM(mvpMatrix, 0)
             if (viewWidth <= 0 || viewHeight <= 0 || bufferWidth <= 0 || bufferHeight <= 0) return
 
-            // Portrait phone usually receives landscape sensor buffers (w > h), rotated via texMatrix
-            val effBufW = if (viewHeight >= viewWidth && bufferWidth > bufferHeight) bufferHeight else bufferWidth
-            val effBufH = if (viewHeight >= viewWidth && bufferWidth > bufferHeight) bufferWidth else bufferHeight
+            val rotated = rotationDegrees == 90 || rotationDegrees == 270
+            val effBufW = if (rotated) bufferHeight else bufferWidth
+            val effBufH = if (rotated) bufferWidth else bufferHeight
 
             val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
             val bufAspect = effBufW.toFloat() / effBufH.toFloat()
 
             var scaleX = 1f
             var scaleY = 1f
-            if (bufAspect > viewAspect) {
-                scaleX = bufAspect / viewAspect
+            if (fitCenter) {
+                if (bufAspect > viewAspect) {
+                    scaleY = viewAspect / bufAspect
+                } else {
+                    scaleX = bufAspect / viewAspect
+                }
             } else {
-                scaleY = viewAspect / bufAspect
+                // Center-crop without distortion
+                if (bufAspect > viewAspect) {
+                    scaleX = bufAspect / viewAspect
+                } else {
+                    scaleY = viewAspect / bufAspect
+                }
             }
             if (mirrorHorizontal) {
                 scaleX = -scaleX
@@ -262,7 +308,8 @@ class GlCameraPreview(context: Context) : GLSurfaceView(context) {
         }
 
         fun release() {
-            releaseCameraSurface()
+            cameraSurface?.release()
+            cameraSurface = null
             surfaceTexture?.release()
             surfaceTexture = null
             if (oesTextureId != 0) {

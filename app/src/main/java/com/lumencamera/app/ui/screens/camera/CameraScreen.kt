@@ -110,6 +110,9 @@ fun CameraScreen(
     val levelState by viewModel.levelState.collectAsState()
     val filters by viewModel.allFilters.collectAsState()
     val cameraError by viewModel.cameraError.collectAsState()
+    val streamNotice by viewModel.streamNotice.collectAsState()
+    val activeStreamConfig by viewModel.activeStreamConfig.collectAsState()
+    val isPreviewShutterCapped by viewModel.isPreviewShutterCapped.collectAsState()
 
     val lifecycleOwner = LocalLifecycleOwner.current
     val context = LocalContext.current
@@ -120,6 +123,13 @@ fun CameraScreen(
 
     val glPreview = remember(context) { GlCameraPreview(context) }
 
+    // Rebind when user toggles live histogram so ImageAnalysis is only attached when needed
+    LaunchedEffect(settings.showHistogram) {
+        if (ui.initialized && !ui.isRecording && !ui.isCapturingTimeLapse) {
+            viewModel.rebindIfReady()
+        }
+    }
+
     // Push real-time shader uniforms directly to GL preview
     LaunchedEffect(
         ui.gradingParams,
@@ -127,7 +137,8 @@ fun CameraScreen(
         settings.showFocusPeaking,
         settings.showHighlightClipping,
         settings.showShadowClipping,
-        ui.facing
+        ui.facing,
+        ui.aspectRatio
     ) {
         glPreview.gradingParams = ui.gradingParams
         glPreview.showZebra = settings.showZebraStripes
@@ -135,6 +146,7 @@ fun CameraScreen(
         glPreview.showHighlightClip = settings.showHighlightClipping
         glPreview.showShadowClip = settings.showShadowClipping
         glPreview.mirrorFrontCamera = ui.facing == CameraLensFacing.FRONT
+        glPreview.fitCenter = ui.aspectRatio != com.lumencamera.app.core.model.AspectRatioOption.FULL_SENSOR
     }
 
     // Lifecycle binding for GLSurfaceView + sensor manager
@@ -373,10 +385,16 @@ fun CameraScreen(
                     CameraTelemetryStrip(
                         telemetry = telemetry,
                         extraBadge = when {
-                            ui.mode == CameraMode.NIGHT -> if (caps?.extensions?.nightSupported == true) "HW NIGHT" else "4F STACK"
+                            isPreviewShutterCapped -> "PREV 1/15s"
+                            ui.mode == CameraMode.NIGHT -> when {
+                                caps?.extensions?.nightSupported == true -> "HW NIGHT"
+                                ui.nightStackingEnabled -> "4F STACK"
+                                else -> "NIGHT 1F"
+                            }
                             ui.mode == CameraMode.PORTRAIT -> if (caps?.extensions?.bokehSupported == true) "HW DEPTH" else "SW BLUR"
                             ui.mode == CameraMode.MACRO -> "MACRO ${Formatters.formatFocusDistance(telemetry.focusDistanceDiopters)}"
                             ui.timer.seconds > 0 -> ui.timer.label
+                            activeStreamConfig?.includeImageAnalysis == true -> "HIST ON"
                             else -> settings.photoFormat.label.takeIf { !ui.mode.isVideo && it != "JPEG" }
                         }
                     )
@@ -387,6 +405,26 @@ fun CameraScreen(
                             color = LumenColors.TextMuted
                         )
                     }
+                }
+            }
+
+            // Minimal opt-in 4F STACK toggle pill in Night mode (when HW extension unavailable)
+            if (ui.mode == CameraMode.NIGHT && caps?.extensions?.nightSupported != true) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MiniPill(
+                        label = if (ui.nightStackingEnabled) "4F STACK: ON" else "4F STACK: OFF",
+                        active = ui.nightStackingEnabled,
+                        onClick = { viewModel.toggleNightStacking() }
+                    )
+                    Text(
+                        text = if (ui.nightStackingEnabled) "Sequential 4-frame capture" else "Single frame capture",
+                        style = TabularReadoutStyle.copy(fontSize = 9.sp),
+                        color = LumenColors.TextSecondary
+                    )
                 }
             }
 
@@ -463,6 +501,18 @@ fun CameraScreen(
                         .background(LumenColors.RecordRed.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
                         .clickable { viewModel.clearCameraError() }
                         .padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+            AnimatedVisibility(visible = streamNotice != null && cameraError == null, enter = fadeIn(), exit = fadeOut()) {
+                Text(
+                    text = streamNotice ?: "",
+                    style = TabularReadoutStyle.copy(fontSize = 10.sp),
+                    color = LumenColors.Accent,
+                    modifier = Modifier
+                        .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(4.dp))
+                        .border(0.5.dp, LumenColors.Accent.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+                        .clickable { viewModel.clearStreamNotice() }
+                        .padding(horizontal = 12.dp, vertical = 5.dp)
                 )
             }
             AnimatedVisibility(visible = ui.toastMessage != null, enter = fadeIn(), exit = fadeOut()) {

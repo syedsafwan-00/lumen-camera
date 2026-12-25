@@ -170,6 +170,16 @@ class CameraCapabilityEngine(private val context: Context) {
             ?.sortedByDescending { it.width.toLong() * it.height.toLong() }
             ?: emptyList()
 
+        val previewSizes = map?.getOutputSizes(android.graphics.SurfaceTexture::class.java)
+            ?.map { SizeInfo(it.width, it.height) }
+            ?.sortedByDescending { it.width.toLong() * it.height.toLong() }
+            ?: emptyList()
+
+        val yuvAnalysisSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)
+            ?.map { SizeInfo(it.width, it.height) }
+            ?.sortedByDescending { it.width.toLong() * it.height.toLong() }
+            ?: emptyList()
+
         val rawSizes = if (hasRaw) {
             map?.getOutputSizes(ImageFormat.RAW_SENSOR)
                 ?.map { SizeInfo(it.width, it.height) }
@@ -197,9 +207,18 @@ class CameraCapabilityEngine(private val context: Context) {
             }.getOrDefault(false)
         } else false
 
-        // Video resolutions & FPS ranges
-        val videoSizes: Array<Size> = map?.getOutputSizes(MediaRecorder::class.java) ?: emptyArray()
+        // Video resolutions & real AE FPS ranges
+        val videoSizesArr: Array<Size> = map?.getOutputSizes(MediaRecorder::class.java) ?: emptyArray()
+        val videoSizeInfos = videoSizesArr
+            .map { SizeInfo(it.width, it.height) }
+            .sortedByDescending { it.width.toLong() * it.height.toLong() }
+
         val fpsRanges: Array<Range<Int>> = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+        val availableFpsRanges = fpsRanges
+            .map { FpsRangeInfo(it.lower, it.upper) }
+            .distinct()
+            .sortedWith(compareBy<FpsRangeInfo> { it.max }.thenBy { it.min })
+
         val highSpeedProfiles = buildList {
             if (map != null) {
                 runCatching {
@@ -216,30 +235,31 @@ class CameraCapabilityEngine(private val context: Context) {
         }
 
         val supportedVideoRes = VideoResolution.entries.filter { res ->
-            videoSizes.any { it.width >= res.width && it.height >= res.height }
+            videoSizesArr.any { it.width >= res.width && it.height >= res.height }
         }.ifEmpty { listOf(VideoResolution.HD_720P) }
 
         val fpsByRes = mutableMapOf<VideoResolution, List<Int>>()
         val candidateFps = listOf(24, 25, 30, 60, 120)
         for (res in supportedVideoRes) {
             val fpsList = mutableSetOf<Int>()
+            val matchingSize = videoSizesArr.firstOrNull { it.width == res.width && it.height == res.height }
+                ?: videoSizesArr.firstOrNull { it.width >= res.width && it.height >= res.height }
+            val minDurNs = if (matchingSize != null && map != null) {
+                runCatching { map.getOutputMinFrameDuration(MediaRecorder::class.java, matchingSize) }.getOrDefault(0L)
+            } else 0L
+            val maxSizeFps = if (minDurNs > 0L) (1_000_000_000.0 / minDurNs) + 0.5 else 120.0
+
             for (fps in candidateFps) {
-                val inNormal = fpsRanges.any { it.upper >= fps && it.lower <= fps }
-                val inHighSpeed = highSpeedProfiles.any { hp ->
+                val hasAeRangeForFps = fpsRanges.any { it.upper >= fps && it.lower <= fps }
+                val hasHighSpeedForFps = highSpeedProfiles.any { hp ->
                     hp.size.width >= res.width && hp.size.height >= res.height &&
                         hp.fpsRanges.any { it.max >= fps }
                 }
-                if (fps <= 60 && inNormal) {
-                    // Check frame duration limit on the stream map if available
-                    val exactSize = videoSizes.firstOrNull { it.width == res.width && it.height == res.height }
-                        ?: videoSizes.firstOrNull { it.width >= res.width && it.height >= res.height }
-                    val minDurNs = if (exactSize != null && map != null) {
-                        runCatching { map.getOutputMinFrameDuration(MediaRecorder::class.java, exactSize) }.getOrDefault(0L)
-                    } else 0L
-                    if (minDurNs <= 0L || (1_000_000_000.0 / minDurNs) + 1.0 >= fps) {
+                if (fps <= 60) {
+                    if (hasAeRangeForFps && maxSizeFps >= fps) {
                         fpsList.add(fps)
                     }
-                } else if (fps >= 120 && inHighSpeed) {
+                } else if (hasHighSpeedForFps) {
                     fpsList.add(fps)
                 }
             }
@@ -294,6 +314,10 @@ class CameraCapabilityEngine(private val context: Context) {
             supportsTenBitVideo = supportsTenBitVideo,
             jpegSizes = jpegSizes,
             rawSizes = rawSizes,
+            previewSizes = previewSizes,
+            yuvAnalysisSizes = yuvAnalysisSizes,
+            videoSizes = videoSizeInfos,
+            availableFpsRanges = availableFpsRanges,
             videoResolutions = supportedVideoRes,
             videoFpsByResolution = fpsByRes,
             highSpeedProfiles = highSpeedProfiles

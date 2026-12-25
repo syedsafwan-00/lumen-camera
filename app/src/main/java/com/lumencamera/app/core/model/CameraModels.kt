@@ -199,14 +199,28 @@ data class CameraCapabilities(
     val supportsTenBitVideo: Boolean,
     val jpegSizes: List<SizeInfo>,
     val rawSizes: List<SizeInfo>,
+    val previewSizes: List<SizeInfo> = emptyList(),
+    val yuvAnalysisSizes: List<SizeInfo> = emptyList(),
+    val videoSizes: List<SizeInfo> = emptyList(),
+    val availableFpsRanges: List<FpsRangeInfo> = emptyList(),
     val videoResolutions: List<VideoResolution>,
     val videoFpsByResolution: Map<VideoResolution, List<Int>>,
     val highSpeedProfiles: List<HighSpeedProfile>,
     val extensions: ExtensionSupport = ExtensionSupport()
 ) {
     val maxPhotoSize: SizeInfo? get() = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+    val maxSensorSize: SizeInfo?
+        get() = if (activeArrayWidth > 0 && activeArrayHeight > 0) {
+            SizeInfo(activeArrayWidth, activeArrayHeight)
+        } else maxPhotoSize
     val supportsFullPro: Boolean get() = supportsManualSensor && isoRange != null && exposureTimeRangeNs != null
     val supportsSlowMotion: Boolean get() = highSpeedProfiles.any { p -> p.fpsRanges.any { it.max >= 120 } }
+    val supports4k60: Boolean get() = videoFpsByResolution[VideoResolution.UHD_4K]?.contains(60) == true
+    val supportsAnalysisWithPhoto: Boolean
+        get() = hardwareLevel.rank >= CameraHardwareLevel.LIMITED.rank &&
+            (yuvAnalysisSizes.isEmpty() || yuvAnalysisSizes.any { it.width >= 640 && it.height >= 480 })
+    val supportsSequentialNightStacking: Boolean
+        get() = hardwareLevel != CameraHardwareLevel.LEGACY || maxPhotoSize != null
     val supportsMacroCloseFocus: Boolean get() =
         minFocusDistanceDiopters >= 8f || physicalLenses.any { it.isMacroCapable }
     val supportsHdr: Boolean get() = extensions.hdrSupported || supportsUltraHdr

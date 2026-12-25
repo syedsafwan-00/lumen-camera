@@ -452,6 +452,112 @@ object CaptureProcessor {
         }
     }
 
+    /**
+     * Genuine single-shot Camera2 manual still JPEG capture used when the user selects
+     * a long shutter speed (> 1/15s). Keeps the live preview separate and properly exposed
+     * while delivering the exact requested ISO and shutter exposure on the saved photo.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun captureManualStillJpeg(
+        context: Context,
+        cameraId: String,
+        outputFile: File,
+        manualIso: Int,
+        manualExposureNs: Long,
+        manualFocusDiopters: Float? = null,
+        jpegOrientation: Int = 90,
+        jpegQuality: Int = 95
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val chars = manager.getCameraCharacteristics(cameraId)
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?: error("Camera stream map unavailable")
+            val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)
+                ?.takeIf { it.isNotEmpty() }
+                ?: error("JPEG output unavailable on camera $cameraId")
+            val targetSize = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }!!
+
+            val thread = HandlerThread("LumenManualStill").apply { start() }
+            val handler = Handler(thread.looper)
+            val reader = ImageReader.newInstance(targetSize.width, targetSize.height, ImageFormat.JPEG, 2)
+
+            var cameraDevice: CameraDevice? = null
+            var captureSession: CameraCaptureSession? = null
+
+            try {
+                val device = suspendCancellableCoroutine<CameraDevice> { cont ->
+                    manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                        override fun onOpened(camera: CameraDevice) {
+                            if (cont.isActive) cont.resume(camera) else camera.close()
+                        }
+                        override fun onDisconnected(camera: CameraDevice) {
+                            camera.close()
+                            if (cont.isActive) cont.resumeWithException(IllegalStateException("Camera disconnected"))
+                        }
+                        override fun onError(camera: CameraDevice, error: Int) {
+                            camera.close()
+                            if (cont.isActive) cont.resumeWithException(IllegalStateException("Camera2 error $error"))
+                        }
+                    }, handler)
+                }
+                cameraDevice = device
+
+                val session = suspendCancellableCoroutine<CameraCaptureSession> { cont ->
+                    @Suppress("DEPRECATION")
+                    device.createCaptureSession(listOf(reader.surface), object : CameraCaptureSession.StateCallback() {
+                        override fun onConfigured(s: CameraCaptureSession) {
+                            if (cont.isActive) cont.resume(s)
+                        }
+                        override fun onConfigureFailed(s: CameraCaptureSession) {
+                            if (cont.isActive) cont.resumeWithException(IllegalStateException("Manual JPEG session failed"))
+                        }
+                    }, handler)
+                }
+                captureSession = session
+
+                val img = suspendCancellableCoroutine<android.media.Image> { cont ->
+                    reader.setOnImageAvailableListener({ r ->
+                        val acquired = r.acquireLatestImage()
+                        if (acquired != null && cont.isActive) cont.resume(acquired)
+                        else acquired?.close()
+                    }, handler)
+
+                    val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(reader.surface)
+                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        set(CaptureRequest.CONTROL_AE_LOCK, false)
+                        set(CaptureRequest.SENSOR_SENSITIVITY, manualIso)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, manualExposureNs)
+                        if (manualFocusDiopters != null) {
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                            set(CaptureRequest.LENS_FOCUS_DISTANCE, manualFocusDiopters)
+                        }
+                        set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+                        set(CaptureRequest.JPEG_QUALITY, jpegQuality.coerceIn(1, 100).toByte())
+                    }
+                    session.capture(req.build(), null, handler)
+                }
+
+                try {
+                    val buf = img.planes[0].buffer
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    outputFile.writeBytes(bytes)
+                    outputFile
+                } finally {
+                    img.close()
+                }
+            } finally {
+                runCatching { captureSession?.close() }
+                runCatching { cameraDevice?.close() }
+                runCatching { reader.close() }
+                thread.quitSafely()
+            }
+        }
+    }
+
     private fun toLumaThumb(bmp: Bitmap, w: Int, h: Int): IntArray {
         val scaled = Bitmap.createScaledBitmap(bmp, w, h, false)
         val px = IntArray(w * h)

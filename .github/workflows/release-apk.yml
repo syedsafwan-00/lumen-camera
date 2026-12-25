@@ -34,25 +34,27 @@ jobs:
 
       - name: Build Debug APK and Run Unit Tests
         run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then TAG="v1.0.1"; fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "APK_NAME=LumenCamera-${TAG}-debug.apk" >> "$GITHUB_ENV"
           gradle assembleDebug testDebugUnitTest --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk LumenCamera-v1.0.0-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk "LumenCamera-${TAG}-debug.apk"
 
       - name: Upload APK Workflow Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LumenCamera-v1.0.0-debug-apk
-          path: LumenCamera-v1.0.0-debug.apk
+          name: ${{ env.APK_NAME }}
+          path: ${{ env.APK_NAME }}
 
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "$TAG" != v* ]]; then TAG="v1.0.0"; fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" LumenCamera-v1.0.0-debug.apk --clobber
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$APK_NAME" --clobber
           else
-            gh release create "$TAG" LumenCamera-v1.0.0-debug.apk \
-              --title "Lumen Camera $TAG" \
-              --notes "Automated GitHub Actions build of Lumen Camera (Android 10+ / API 29–35). Zero internet permissions, APK v2 signed."
+            gh release create "$RELEASE_TAG" "$APK_NAME" \
+              --title "Lumen Camera $RELEASE_TAG" \
+              --notes "Lumen Camera $RELEASE_TAG — fixes unsupported stream configurations, separates Photo/Video/Pro modes, makes Night 4F Stack opt-in sequential capture, fixes blurry/overexposed preview (8-8-8-8 EGL, ResolutionSelector, long-shutter preview cap, unit ColorSpaceTransform, single-authority EV), and adds automatic fallback recovery."
           fi
